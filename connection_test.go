@@ -2150,6 +2150,151 @@ func TestConnectionGSOBatchPreservesDatagramAtBufferTail(t *testing.T) {
 	require.Equal(t, numSmall+1, sent)
 }
 
+// A packet peeled onto a new batch was already registered with the marking of
+// the batch it was packed into. If the marking changes as it is registered (it
+// is the last ECN testing packet), it must still be sent with the registered
+// marking, on its own; only later batches take the new one.
+func TestConnectionGSOBatchPeelKeepsRegisteredECNMarking(t *testing.T) {
+	mockCtrl := gomock.NewController(t)
+	tp := newTestPacketPacker(t, mockCtrl, protocol.PerspectiveServer)
+	tc := newServerTestConnection(t, mockCtrl, nil, true, connectionOptSentPacketHandler(tp.pnManager))
+	tc.conn.packer = tp.packer
+	queue := tc.conn.sendQueue.(*sendQueue)
+	t.Cleanup(queue.drain)
+
+	const pnLen = protocol.PacketNumberLen2
+	var pn protocol.PacketNumber
+	tp.pnManager.EXPECT().PeekPacketNumber(protocol.Encryption1RTT).DoAndReturn(func(protocol.EncryptionLevel) (protocol.PacketNumber, protocol.PacketNumberLen) {
+		return pn, pnLen
+	}).AnyTimes()
+	tp.pnManager.EXPECT().PopPacketNumber(protocol.Encryption1RTT).DoAndReturn(func(protocol.EncryptionLevel) protocol.PacketNumber {
+		pn++
+		return pn - 1
+	}).AnyTimes()
+	tp.pnManager.EXPECT().SendMode(gomock.Any()).Return(ackhandler.SendAny).AnyTimes()
+	marking := protocol.ECT0
+	tp.pnManager.EXPECT().ECNMode(true).DoAndReturn(func(bool) protocol.ECN { return marking }).AnyTimes()
+	// Registering the tenth packet, the oversized one, ends ECN testing.
+	sent := 0
+	tp.pnManager.EXPECT().SentPacket(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+		func(time.Time, protocol.PacketNumber, protocol.PacketNumber, []ackhandler.StreamFrame, []ackhandler.Frame, protocol.EncryptionLevel, protocol.ECN, protocol.ByteCount, bool) {
+			sent++
+			if sent == 10 {
+				marking = protocol.ECNNon
+			}
+		},
+	).AnyTimes()
+	tp.framer.EXPECT().HasData().Return(false).AnyTimes()
+	tp.ackFramer.EXPECT().GetAckFrame(protocol.Encryption1RTT, gomock.Any(), true).AnyTimes()
+	sealer := newMockShortHeaderSealer(mockCtrl)
+	tp.sealingManager.EXPECT().Get1RTTSealer().Return(sealer, nil).AnyTimes()
+
+	const version = protocol.Version1
+	headerLen := int(wire.ShortHeaderLen(tp.packer.getDestConnID(), pnLen))
+	overhead := sealer.Overhead()
+	small := &wire.DatagramFrame{DataLenPresent: true, Data: bytes.Repeat([]byte{1}, 400)}
+	large := &wire.DatagramFrame{DataLenPresent: true, Data: bytes.Repeat([]byte{2}, 800)}
+	segSize := headerLen + int(small.Length(version)) + overhead
+	largePacketSize := headerLen + int(large.Length(version)) + overhead
+	require.Greater(t, largePacketSize, segSize)
+	require.LessOrEqual(t, largePacketSize, int(tc.conn.maxPacketSize()))
+	for range 9 {
+		require.NoError(t, tp.datagramQueue.Add(small))
+	}
+	require.NoError(t, tp.datagramQueue.Add(large))
+	require.NoError(t, tp.datagramQueue.Add(small))
+
+	require.NoError(t, tc.conn.sendPacketsWithGSO(time.Now()))
+	require.Nil(t, tp.datagramQueue.Peek())
+
+	type batch struct {
+		ecn      protocol.ECN
+		gsoSize  uint16
+		segments int
+	}
+	var batches []batch
+	for len(queue.queue) > 0 {
+		entry := <-queue.queue
+		batches = append(batches, batch{
+			ecn:      entry.ecn,
+			gsoSize:  entry.gsoSize,
+			segments: int((entry.buf.Len() + protocol.ByteCount(entry.gsoSize) - 1) / protocol.ByteCount(entry.gsoSize)),
+		})
+		entry.buf.Release()
+	}
+	require.Equal(t, []batch{
+		{protocol.ECT0, uint16(segSize), 9},
+		{protocol.ECT0, uint16(largePacketSize), 1},
+		{protocol.ECNNon, uint16(segSize), 1},
+	}, batches)
+}
+
+// The real ECN tracker changes its marking when the tenth ECT(0) packet is
+// registered. Check the peel against it: that packet, peeled onto a batch of
+// its own, still goes out marked, and every later packet takes the new marking.
+func TestConnectionGSOBatchPeelAtECNTestingBoundary(t *testing.T) {
+	mockCtrl := gomock.NewController(t)
+	tc := newServerTestConnection(t, mockCtrl, nil, true)
+	sph, _ := ackhandler.NewAckHandler(0, 1200, &utils.RTTStats{}, true, true, protocol.PerspectiveServer, nil, utils.DefaultLogger)
+	tc.conn.sentPacketHandler = sph
+	destConnID := tc.destConnID
+	framer := NewMockFrameSource(mockCtrl)
+	ackFramer := NewMockAckFrameSource(mockCtrl)
+	sealingManager := NewMockSealingManager(mockCtrl)
+	datagramQueue := newDatagramQueue(func() {}, utils.DefaultLogger)
+	tc.conn.packer = newPacketPacker(
+		destConnID, func() protocol.ConnectionID { return destConnID },
+		newCryptoStream(), newCryptoStream(), sph, newRetransmissionQueue(),
+		sealingManager, framer, ackFramer, datagramQueue, protocol.PerspectiveServer,
+	)
+	framer.EXPECT().HasData().Return(false).AnyTimes()
+	ackFramer.EXPECT().GetAckFrame(protocol.Encryption1RTT, gomock.Any(), true).AnyTimes()
+	sealer := newMockShortHeaderSealer(mockCtrl)
+	sealingManager.EXPECT().Get1RTTSealer().Return(sealer, nil).AnyTimes()
+	queue := tc.conn.sendQueue.(*sendQueue)
+	t.Cleanup(queue.drain)
+
+	const version = protocol.Version1
+	small := &wire.DatagramFrame{DataLenPresent: true, Data: bytes.Repeat([]byte{1}, 400)}
+	large := &wire.DatagramFrame{DataLenPresent: true, Data: bytes.Repeat([]byte{2}, 800)}
+	for range 9 {
+		require.NoError(t, datagramQueue.Add(small))
+	}
+	require.NoError(t, datagramQueue.Add(large))
+	for range 6 {
+		require.NoError(t, datagramQueue.Add(small))
+	}
+	require.Equal(t, protocol.ECT0, sph.ECNMode(true), "the tracker starts out testing the path")
+
+	require.NoError(t, tc.conn.sendPacketsWithGSO(time.Now()))
+	require.Nil(t, datagramQueue.Peek())
+	require.Equal(t, protocol.ECNNon, sph.ECNMode(true), "registering the tenth packet ends testing")
+
+	headerLen := int(wire.ShortHeaderLen(destConnID, protocol.PacketNumberLen2))
+	smallSeg := uint16(headerLen + int(small.Length(version)) + sealer.Overhead())
+	largeSeg := uint16(headerLen + int(large.Length(version)) + sealer.Overhead())
+	type batch struct {
+		ecn      protocol.ECN
+		gsoSize  uint16
+		segments int
+	}
+	var batches []batch
+	for len(queue.queue) > 0 {
+		entry := <-queue.queue
+		batches = append(batches, batch{
+			ecn:      entry.ecn,
+			gsoSize:  entry.gsoSize,
+			segments: int((entry.buf.Len() + protocol.ByteCount(entry.gsoSize) - 1) / protocol.ByteCount(entry.gsoSize)),
+		})
+		entry.buf.Release()
+	}
+	require.Equal(t, []batch{
+		{protocol.ECT0, smallSeg, 9},
+		{protocol.ECT0, largeSeg, 1},
+		{protocol.ECNNon, smallSeg, 6},
+	}, batches)
+}
+
 // A later packet larger than the batch's UDP_SEGMENT size (DATAGRAM then
 // STREAM) must be peeled onto a new batch. The kernel never splits a
 // segment longer than segSize; leaving the oversized packet in the buffer

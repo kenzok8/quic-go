@@ -2150,11 +2150,14 @@ func (s *connection) sendPacketsWithGSO(now time.Time) error {
 						return errSendQueueStopped
 					}
 				}
+				// The peeled packet was registered with ecn, so the new batch
+				// keeps that marking. If the mode changed as it was packed, the
+				// marking check below sends it on its own before any packet
+				// takes the new one.
 				buf = oversize
 				segSize = size
 				lastSize = size
 				stopMerging = false
-				ecn = s.sentPacketHandler.ECNMode(true)
 			} else if stopMerging || size != lastSize {
 				// First packet of a different (smaller) size: it
 				// stays in the buffer as the batch's last segment.

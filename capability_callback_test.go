@@ -4,10 +4,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/olicesx/quic-go/internal/flowcontrol"
+	"github.com/olicesx/quic-go/internal/mocks"
 	"github.com/olicesx/quic-go/internal/protocol"
 	"github.com/olicesx/quic-go/internal/wire"
 
 	"github.com/stretchr/testify/require"
+	"go.uber.org/mock/gomock"
 )
 
 // newCapabilityCallbackTestMap returns a streams map whose capability callback
@@ -71,6 +74,31 @@ func TestCapabilityCallbackIgnoresUnidirectionalLimits(t *testing.T) {
 	m.HandleMaxStreamsFrame(&wire.MaxStreamsFrame{Type: protocol.StreamTypeBidi, MaxStreamNum: 64})
 	m.HandleMaxStreamsFrame(&wire.MaxStreamsFrame{Type: protocol.StreamTypeUni, MaxStreamNum: 16})
 	require.Equal(t, []int64{64}, capabilities)
+}
+
+// A 0-RTT rejection rebuilds the stream tables. The report that follows must
+// describe the new table, not carry the 0-RTT usage over.
+func TestCapabilityCallbackRebuildsAfter0RTTRejection(t *testing.T) {
+	var capabilities []int64
+	mockCtrl := gomock.NewController(t)
+	m := newStreamsMap(t.Context(), NewMockStreamSender(mockCtrl), func(wire.Frame) {},
+		func(protocol.StreamID) flowcontrol.StreamFlowController {
+			return mocks.NewMockStreamFlowController(mockCtrl)
+		},
+		0, 0, protocol.PerspectiveClient, func(n int64) { capabilities = append(capabilities, n) })
+	params := &wire.TransportParameters{MaxBidiStreamNum: 100, MaxUniStreamNum: 100}
+	m.UpdateLimits(params)
+	for range 30 {
+		_, err := m.OpenStream()
+		require.NoError(t, err)
+	}
+
+	m.ResetFor0RTT()
+	m.UseResetMaps()
+	m.UpdateLimits(params)
+
+	require.Len(t, capabilities, 32)
+	require.Equal(t, []int64{100, 70, 100}, []int64{capabilities[0], capabilities[30], capabilities[31]})
 }
 
 // The counterpart of the contract test: calling back into the connection from
