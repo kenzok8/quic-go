@@ -350,9 +350,9 @@ type Config struct {
 	// Enable QUIC datagram support (RFC 9221).
 	EnableDatagrams bool
 	Tracer          func(context.Context, logging.Perspective, ConnectionID) *logging.ConnectionTracer
-	// CapabilityCallback is called when the number of streams this endpoint is
-	// allowed to open changes. n is the number of streams that can be opened
-	// right now, without waiting for a MAX_STREAMS frame.
+	// CapabilityCallback reports changes to the peer's available bidirectional
+	// stream quota. n is the number of bidirectional streams that can be opened
+	// without waiting for a MAX_STREAMS frame.
 	//
 	// The callback is called synchronously, while the connection's streams-map
 	// lock is held. Depending on what triggered it, it runs either on the

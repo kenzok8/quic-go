@@ -146,7 +146,7 @@ func (m *outgoingStreamsMap[T]) openStream() T {
 	s := m.newStream(m.nextStream)
 	m.streams[m.nextStream] = s
 	m.nextStream++
-	m.capabilityCallback(int64(m.maxStream - m.nextStream))
+	m.capabilityCallback(int64(m.maxStream - m.nextStream + 1))
 	return s
 }
 
@@ -204,7 +204,7 @@ func (m *outgoingStreamsMap[T]) SetMaxStream(num protocol.StreamNum) {
 		return
 	}
 	m.maxStream = num
-	m.capabilityCallback(int64(m.maxStream - m.nextStream))
+	m.capabilityCallback(int64(m.maxStream - m.nextStream + 1))
 	m.blockedSent = false
 	if m.maxStream < m.nextStream-1+protocol.StreamNum(len(m.openQueue)) {
 		m.maybeSendBlockedFrame()

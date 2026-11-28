@@ -2076,10 +2076,6 @@ func (s *connection) sendPacketsWithoutGSO(now time.Time) error {
 	}
 }
 
-func maxPacketSizeForGSOBuffer(buf *packetBuffer, maxSize protocol.ByteCount) protocol.ByteCount {
-	return min(maxSize, buf.Cap()-buf.Len())
-}
-
 func (s *connection) sendPacketsWithGSO(now time.Time) error {
 	maxSize := s.maxPacketSize()
 
@@ -2090,14 +2086,9 @@ func (s *connection) sendPacketsWithGSO(now time.Time) error {
 	// kernel splits the payload into segSize chunks, so the final
 	// segment may legitimately be shorter, never longer).
 	//
-	// AppendPacket uses the smaller of maxSize and the remaining batch
-	// capacity, and registerPackedShortHeaderPacket runs immediately, so a
-	// later STREAM packet that is larger than the current DATAGRAM-sized
-	// batch cannot be rewritten. If that packet
-	// stayed in the buffer, UDP_SEGMENT would cut it into a full
-	// segSize chunk plus a leftover that the peer would parse as a
-	// second packet. Peel it onto a fresh buffer as the next batch's
-	// first packet instead.
+	// A packet larger than segSize has already been registered by the time
+	// its size is known. Peel it onto a fresh buffer as the next batch's
+	// first packet so UDP_SEGMENT splits it at the correct boundary.
 	//
 	// Upstream only merged full-size packets, which never happens for
 	// DATAGRAM (UDP relay) traffic: a datagram packet is short-header +
@@ -2116,8 +2107,7 @@ func (s *connection) sendPacketsWithGSO(now time.Time) error {
 		buf := getLargePacketBuffer()
 		for {
 			var dontSendMore bool
-			packetMaxSize := maxPacketSizeForGSOBuffer(buf, maxSize)
-			size, err := s.appendOneShortHeaderPacket(buf, packetMaxSize, ecn, now)
+			size, err := s.appendOneShortHeaderPacket(buf, maxSize, ecn, now)
 			if err != nil {
 				if err != errNothingToPack {
 					return err
@@ -2193,8 +2183,9 @@ func (s *connection) sendPacketsWithGSO(now time.Time) error {
 			//    segment size (GSO requires uniform segments; this extends the
 			//    upstream full-size-only condition to DATAGRAM traffic)
 			// 3. The next packet will have the same ECN marking
-			// 4. We still have enough space for another packet in the buffer
-			if !dontSendMore && !stopMerging && segSize > 0 && size == segSize && nextECN == ecn && buf.Len()+segSize <= buf.Cap() {
+			// 4. We still have room for a full-size packet. A smaller limit
+			//    could make the packer discard a DATAGRAM that fits the path MTU.
+			if !dontSendMore && !stopMerging && segSize > 0 && size == segSize && nextECN == ecn && buf.Len()+maxSize <= buf.Cap() {
 				continue
 			}
 

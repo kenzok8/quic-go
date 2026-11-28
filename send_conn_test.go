@@ -59,15 +59,51 @@ func TestSendConnDetectGSOFailure(t *testing.T) {
 	remoteAddr := &net.UDPAddr{IP: net.IPv4(192, 168, 100, 200), Port: 1337}
 	rawConn := NewMockRawConn(gomock.NewController(t))
 	rawConn.EXPECT().LocalAddr()
-	rawConn.EXPECT().capabilities().Return(connCapabilities{GSO: true}).MinTimes(1)
+	// Signal before sconn.capabilities reads the flag, leaving the read and write unordered.
+	checkingCapabilities := make(chan struct{})
+	rawConn.EXPECT().capabilities().DoAndReturn(func() connCapabilities {
+		close(checkingCapabilities)
+		return connCapabilities{GSO: true}
+	})
+	rawConn.EXPECT().capabilities().Return(connCapabilities{GSO: true})
 	c := newSendConn(rawConn, remoteAddr, packetInfo{}, utils.DefaultLogger)
 	gomock.InOrder(
-		rawConn.EXPECT().WritePacket([]byte("foobar"), remoteAddr, gomock.Any(), uint16(4), protocol.ECNCE).Return(0, errGSO),
+		rawConn.EXPECT().WritePacket([]byte("foobar"), remoteAddr, gomock.Any(), uint16(4), protocol.ECNCE).
+			DoAndReturn(func([]byte, net.Addr, []byte, uint16, protocol.ECN) (int, error) {
+				<-checkingCapabilities
+				return 0, errGSO
+			}),
 		rawConn.EXPECT().WritePacket([]byte("foob"), remoteAddr, gomock.Any(), uint16(0), protocol.ECNCE).Return(4, nil),
 		rawConn.EXPECT().WritePacket([]byte("ar"), remoteAddr, gomock.Any(), uint16(0), protocol.ECNCE).Return(2, nil),
 	)
-	require.NoError(t, c.Write([]byte("foobar"), 4, protocol.ECNCE))
+	checkedCapabilities := make(chan struct{})
+	go func() {
+		defer close(checkedCapabilities)
+		c.capabilities()
+	}()
+	err := c.Write([]byte("foobar"), 4, protocol.ECNCE)
+	<-checkedCapabilities
+	require.NoError(t, err)
 	require.False(t, c.capabilities().GSO)
+}
+
+func TestSendConnDoesNotFallBackOnUnsegmentedWriteError(t *testing.T) {
+	if !platformSupportsGSO {
+		t.Skip("GSO is not supported on this platform")
+	}
+
+	for name, gsoSize := range map[string]uint16{"plain write": 0, "single segment": 6} {
+		t.Run(name, func(t *testing.T) {
+			remoteAddr := &net.UDPAddr{IP: net.IPv4(192, 168, 100, 200), Port: 1337}
+			rawConn := NewMockRawConn(gomock.NewController(t))
+			rawConn.EXPECT().LocalAddr()
+			rawConn.EXPECT().capabilities().Return(connCapabilities{GSO: true})
+			rawConn.EXPECT().WritePacket([]byte("foobar"), remoteAddr, gomock.Any(), gsoSize, protocol.ECNCE).Return(0, errGSO)
+			c := newSendConn(rawConn, remoteAddr, packetInfo{}, utils.DefaultLogger)
+			require.ErrorIs(t, c.Write([]byte("foobar"), gsoSize, protocol.ECNCE), errGSO)
+			require.True(t, c.capabilities().GSO)
+		})
+	}
 }
 
 func TestSendConnSendmsgFailures(t *testing.T) {

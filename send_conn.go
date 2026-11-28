@@ -29,7 +29,7 @@ type sconn struct {
 
 	packetInfoOOB []byte
 	// If GSO enabled, and we receive a GSO error for this remote address, GSO is disabled.
-	gotGSOError bool
+	gotGSOError atomic.Bool
 	// Used to catch the error sometimes returned by the first sendmsg call on Linux,
 	// see https://github.com/golang/go/issues/63322.
 	wroteFirstPacket bool
@@ -65,19 +65,17 @@ func newSendConn(c rawConn, remote net.Addr, info packetInfo, logger utils.Logge
 func (c *sconn) Write(p []byte, gsoSize uint16, ecn protocol.ECN) error {
 	remoteAddr := c.remoteAddr.Load().(net.Addr)
 	err := c.writePacket(p, remoteAddr, c.packetInfoOOB, gsoSize, ecn)
-	if err != nil && isGSOError(err) {
+	// Only a multi-segment write requests UDP GSO.
+	if err != nil && gsoSize > 0 && len(p) > int(gsoSize) && isGSOError(err) {
 		// disable GSO for future calls
-		c.gotGSOError = true
+		c.gotGSOError.Store(true)
 		if c.logger.Debug() {
 			c.logger.Debugf("GSO failed when sending to %s", remoteAddr)
 		}
 		// send out the packets one by one
 		for len(p) > 0 {
-			l := len(p)
-			if l > int(gsoSize) {
-				l = int(gsoSize)
-			}
-			if _, err := c.WritePacket(p[:l], remoteAddr, c.packetInfoOOB, 0, ecn); err != nil {
+			l := min(len(p), int(gsoSize))
+			if err := c.writePacket(p[:l], remoteAddr, c.packetInfoOOB, 0, ecn); err != nil {
 				return err
 			}
 			p = p[l:]
@@ -99,7 +97,7 @@ func (c *sconn) writePacket(p []byte, addr net.Addr, oob []byte, gsoSize uint16,
 func (c *sconn) capabilities() connCapabilities {
 	capabilities := c.rawConn.capabilities()
 	if capabilities.GSO {
-		capabilities.GSO = !c.gotGSOError
+		capabilities.GSO = !c.gotGSOError.Load()
 	}
 	return capabilities
 }

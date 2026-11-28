@@ -2,6 +2,7 @@ package quic
 
 import (
 	"errors"
+	"slices"
 
 	"github.com/olicesx/quic-go/internal/protocol"
 	"github.com/olicesx/quic-go/internal/utils"
@@ -24,6 +25,8 @@ type frameSorter struct {
 	queue   map[protocol.ByteCount]frameSorterEntry
 	readPos protocol.ByteCount
 	gapTree *tree.Btree[utils.ByteInterval]
+
+	shortFramesSinceCompaction int
 }
 
 var errDuplicateStreamData = errors.New("duplicate stream data")
@@ -192,7 +195,60 @@ func (s *frameSorter) push(data []byte, offset protocol.ByteCount, releaser fram
 	}
 
 	s.queue[start] = frameSorterEntry{Data: data, Releaser: releaser}
+	s.maybeCompactShortFrames(len(data))
 	return nil
+}
+
+// maybeCompactShortFrames leaves packet-sized frames and small queues alone.
+// Amortize a scan over thousands of new short frames so fragmented data that
+// cannot be merged does not cause a scan on each push.
+func (s *frameSorter) maybeCompactShortFrames(frameLen int) {
+	const compactInterval = 4096
+	if frameLen >= protocol.MinStreamFrameBufferSize || len(s.queue) < compactInterval {
+		return
+	}
+	s.shortFramesSinceCompaction++
+	if s.shortFramesSinceCompaction < compactInterval {
+		return
+	}
+	s.shortFramesSinceCompaction = 0
+
+	offsets := make([]protocol.ByteCount, 0, compactInterval)
+	for offset, entry := range s.queue {
+		if len(entry.Data) < protocol.MinStreamFrameBufferSize {
+			offsets = append(offsets, offset)
+		}
+	}
+	slices.Sort(offsets)
+
+	// Coalesce only contiguous runs, in packet-sized chunks. Gaps and read
+	// position stay unchanged. A new chunk owns its data before any frame
+	// backing that chunk is returned to the pool.
+	for len(offsets) > 1 {
+		start := offsets[0]
+		size := len(s.queue[start].Data)
+		n := 1
+		for n < len(offsets) && offsets[n] == start+protocol.ByteCount(size) {
+			size += len(s.queue[offsets[n]].Data)
+			n++
+			if size >= protocol.MinInitialPacketSize {
+				break
+			}
+		}
+		if n > 1 {
+			data := make([]byte, 0, size)
+			for _, offset := range offsets[:n] {
+				entry := s.queue[offset]
+				data = append(data, entry.Data...)
+				delete(s.queue, offset)
+				if entry.Releaser != nil {
+					entry.Releaser.PutBack()
+				}
+			}
+			s.queue[start] = frameSorterEntry{Data: data}
+		}
+		offsets = offsets[n:]
+	}
 }
 
 // deleteConsecutive deletes consecutive frames from the queue, starting at pos

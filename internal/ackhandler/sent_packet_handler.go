@@ -83,7 +83,9 @@ type sentPacketHandler struct {
 	// Only applies to the application-data packet number space.
 	lowestNotConfirmedAcked protocol.PacketNumber
 
-	ackedPackets     []*packet // to avoid allocations in detectAndRemoveAckedPackets
+	ackedPackets []*packet // to avoid allocations in detectAndRemoveAckedPackets
+
+	// Reused across events. Congestion controllers consume these vectors during the callback.
 	ackedPacketsInfo []congestionExt.AckedPacketInfo
 	lostPacketsInfo  []congestionExt.LostPacketInfo
 
@@ -386,7 +388,7 @@ func (h *sentPacketHandler) ReceivedAck(ack *wire.AckFrame, encLevel protocol.En
 
 	pnSpace.largestAcked = max(pnSpace.largestAcked, largestAcked)
 
-	if err := h.detectLostPackets(rcvTime, encLevel, cc); err != nil {
+	if err := h.detectLostPackets(rcvTime, encLevel, cc, priorInFlight); err != nil {
 		return false, err
 	}
 	h.ackedPacketsInfo = h.ackedPacketsInfo[:0]
@@ -413,9 +415,7 @@ func (h *sentPacketHandler) ReceivedAck(ack *wire.AckFrame, encLevel protocol.En
 
 	// After this point, we must not use ackedPackets any longer!
 	// We've already returned the buffers.
-	ackedPackets = nil       //nolint:ineffassign // This is just to be on the safe side.
-	h.ackedPacketsInfo = nil //nolint:ineffassign // This is just to be on the safe side.
-	h.lostPacketsInfo = nil  //nolint:ineffassign // This is just to be on the safe side.
+	ackedPackets = nil //nolint:ineffassign // This is just to be on the safe side.
 
 	// Reset the pto_count unless the client is unsure if the server has validated the client's address.
 	if h.peerCompletedAddressValidation {
@@ -642,6 +642,7 @@ func (h *sentPacketHandler) detectLostPackets(
 	now time.Time,
 	encLevel protocol.EncryptionLevel,
 	cc congestion.SendAlgorithmWithDebugInfos,
+	priorInFlight protocol.ByteCount,
 ) error {
 	h.lostPacketsInfo = h.lostPacketsInfo[:0]
 	pnSpace := h.getPacketNumberSpace(encLevel)
@@ -656,7 +657,6 @@ func (h *sentPacketHandler) detectLostPackets(
 	// Packets sent before this time are deemed lost.
 	lostSendTime := now.Add(-lossDelay)
 
-	priorInFlight := h.bytesInFlight
 	err := pnSpace.history.Iterate(func(p *packet) (bool, error) {
 		if p.PacketNumber > pnSpace.largestAcked {
 			return false, nil
@@ -699,11 +699,11 @@ func (h *sentPacketHandler) detectLostPackets(
 				h.queueFramesForRetransmission(p)
 				if !p.IsPathMTUProbePacket {
 					cc.OnCongestionEvent(p.PacketNumber, p.Length, priorInFlight)
+					h.lostPacketsInfo = append(h.lostPacketsInfo, congestionExt.LostPacketInfo{
+						PacketNumber: congestionExt.PacketNumber(p.PacketNumber),
+						BytesLost:    congestionExt.ByteCount(p.Length),
+					})
 				}
-				h.lostPacketsInfo = append(h.lostPacketsInfo, congestionExt.LostPacketInfo{
-					PacketNumber: congestionExt.PacketNumber(p.PacketNumber),
-					BytesLost:    congestionExt.ByteCount(p.Length),
-				})
 				if encLevel == protocol.Encryption1RTT && h.ecnTracker != nil {
 					h.ecnTracker.LostPacket(p.PacketNumber)
 				}
@@ -718,6 +718,8 @@ func (h *sentPacketHandler) OnLossDetectionTimeout(now time.Time) error {
 	defer h.setLossDetectionTimer(now)
 	earliestLossTime, encLevel := h.getLossTimeAndSpace()
 	if !earliestLossTime.IsZero() {
+		cc := h.getCongestionControl()
+		priorInFlight := h.bytesInFlight
 		if h.logger.Debug() {
 			h.logger.Debugf("Loss detection alarm fired in loss timer mode. Loss time: %s", earliestLossTime)
 		}
@@ -725,7 +727,13 @@ func (h *sentPacketHandler) OnLossDetectionTimeout(now time.Time) error {
 			h.tracer.LossTimerExpired(logging.TimerTypeACK, encLevel)
 		}
 		// Early retransmit or time loss detection
-		return h.detectLostPackets(now, encLevel, h.getCongestionControl())
+		if err := h.detectLostPackets(now, encLevel, cc, priorInFlight); err != nil {
+			return err
+		}
+		if cex, ok := cc.(congestion.SendAlgorithmEx); ok && len(h.lostPacketsInfo) != 0 {
+			cex.OnCongestionEventEx(priorInFlight, now, nil, h.lostPacketsInfo)
+		}
+		return nil
 	}
 
 	// PTO

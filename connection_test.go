@@ -2075,10 +2075,79 @@ func TestConnectionGSOBatchPacketSize(t *testing.T) {
 	}
 }
 
-func TestGSOPacketMaxSizeIsBoundedByRemainingCapacity(t *testing.T) {
-	buf := &packetBuffer{Data: make([]byte, 19_114, protocol.MaxLargePacketBufferSize)}
-	require.Equal(t, protocol.ByteCount(1_366), maxPacketSizeForGSOBuffer(buf, protocol.MaxPacketBufferSize))
-	require.Equal(t, protocol.ByteCount(1_200), maxPacketSizeForGSOBuffer(buf, 1_200))
+func TestConnectionGSOBatchPreservesDatagramAtBufferTail(t *testing.T) {
+	mockCtrl := gomock.NewController(t)
+	tp := newTestPacketPacker(t, mockCtrl, protocol.PerspectiveServer)
+	tc := newServerTestConnection(t, mockCtrl, nil, true, connectionOptSentPacketHandler(tp.pnManager))
+	tc.conn.packer = tp.packer
+	queue := tc.conn.sendQueue.(*sendQueue)
+	t.Cleanup(queue.drain)
+
+	const pnLen = protocol.PacketNumberLen2
+	var pn protocol.PacketNumber
+	tp.pnManager.EXPECT().PeekPacketNumber(protocol.Encryption1RTT).DoAndReturn(func(protocol.EncryptionLevel) (protocol.PacketNumber, protocol.PacketNumberLen) {
+		return pn, pnLen
+	}).AnyTimes()
+	tp.pnManager.EXPECT().PopPacketNumber(protocol.Encryption1RTT).DoAndReturn(func(protocol.EncryptionLevel) protocol.PacketNumber {
+		pn++
+		return pn - 1
+	}).AnyTimes()
+	tp.pnManager.EXPECT().SendMode(gomock.Any()).Return(ackhandler.SendAny).AnyTimes()
+	tp.pnManager.EXPECT().ECNMode(true).Return(protocol.ECT1).AnyTimes()
+	tp.pnManager.EXPECT().SentPacket(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).AnyTimes()
+	tp.framer.EXPECT().HasData().Return(false).AnyTimes()
+	tp.ackFramer.EXPECT().GetAckFrame(protocol.Encryption1RTT, gomock.Any(), true).AnyTimes()
+	sealer := newMockShortHeaderSealer(mockCtrl)
+	tp.sealingManager.EXPECT().Get1RTTSealer().Return(sealer, nil).AnyTimes()
+
+	const version = protocol.Version1
+	headerLen := int(wire.ShortHeaderLen(tp.packer.getDestConnID(), pnLen))
+	overhead := sealer.Overhead()
+	small := &wire.DatagramFrame{DataLenPresent: true, Data: bytes.Repeat([]byte{1}, 400)}
+	large := &wire.DatagramFrame{DataLenPresent: true, Data: bytes.Repeat([]byte{2}, 800)}
+	segSize := headerLen + int(small.Length(version)) + overhead
+	largePacketSize := headerLen + int(large.Length(version)) + overhead
+	// Place the larger DATAGRAM where a batch filled with small packets used
+	// to have room for another segment, but too little room for this packet.
+	numSmall := protocol.MaxLargePacketBufferSize/segSize - 1
+	remaining := protocol.MaxLargePacketBufferSize - numSmall*segSize
+	require.GreaterOrEqual(t, remaining, segSize)
+	require.Less(t, remaining, largePacketSize)
+	require.LessOrEqual(t, largePacketSize, int(tc.conn.maxPacketSize()))
+	for range numSmall {
+		require.NoError(t, tp.datagramQueue.Add(small))
+	}
+	require.NoError(t, tp.datagramQueue.Add(large))
+
+	require.NoError(t, tc.conn.sendPacketsWithGSO(time.Now()))
+	require.Nil(t, tp.datagramQueue.Peek())
+
+	smallPayload, err := small.Append(nil, version)
+	require.NoError(t, err)
+	largePayload, err := large.Append(nil, version)
+	require.NoError(t, err)
+	var sent int
+	for len(queue.queue) > 0 {
+		entry := <-queue.queue
+		defer entry.buf.Release()
+		require.Positive(t, entry.gsoSize)
+		if sent == 0 {
+			require.Equal(t, uint16(segSize), entry.gsoSize)
+			require.Greater(t, entry.buf.Len(), protocol.ByteCount(segSize))
+		}
+		for b := entry.buf.Data; len(b) > 0; {
+			segmentLen := min(len(b), int(entry.gsoSize))
+			want := smallPayload
+			if sent == numSmall {
+				want = largePayload
+			}
+			require.Equal(t, headerLen+len(want)+overhead, segmentLen)
+			require.Equal(t, want, b[headerLen:segmentLen-overhead])
+			sent++
+			b = b[segmentLen:]
+		}
+	}
+	require.Equal(t, numSmall+1, sent)
 }
 
 // A later packet larger than the batch's UDP_SEGMENT size (DATAGRAM then

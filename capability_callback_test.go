@@ -49,6 +49,30 @@ func TestCapabilityCallbackRunsWithTheStreamsMapLockHeld(t *testing.T) {
 	require.True(t, lockStates[1], "callback must run with the streams map lock held")
 }
 
+func TestCapabilityCallbackReportsRemainingBidirectionalStreams(t *testing.T) {
+	var capabilities []int64
+	m := newCapabilityCallbackTestMap(func(n int64) { capabilities = append(capabilities, n) })
+	m.SetMaxStream(0)
+	m.SetMaxStream(2)
+	for range 2 {
+		_, err := m.OpenStream()
+		require.NoError(t, err)
+	}
+	_, err := m.OpenStream()
+	require.ErrorIs(t, err, &StreamLimitReachedError{})
+	m.SetMaxStream(3)
+	require.Equal(t, []int64{0, 2, 1, 0, 1}, capabilities)
+}
+
+func TestCapabilityCallbackIgnoresUnidirectionalLimits(t *testing.T) {
+	var capabilities []int64
+	m := newStreamsMap(t.Context(), nil, func(wire.Frame) {}, nil, 0, 0,
+		protocol.PerspectiveClient, func(n int64) { capabilities = append(capabilities, n) })
+	m.HandleMaxStreamsFrame(&wire.MaxStreamsFrame{Type: protocol.StreamTypeBidi, MaxStreamNum: 64})
+	m.HandleMaxStreamsFrame(&wire.MaxStreamsFrame{Type: protocol.StreamTypeUni, MaxStreamNum: 16})
+	require.Equal(t, []int64{64}, capabilities)
+}
+
 // The counterpart of the contract test: calling back into the connection from
 // the callback deadlocks, because the callback holds the streams map lock.
 // The documented misuse must not silently work, so this test pins it down.

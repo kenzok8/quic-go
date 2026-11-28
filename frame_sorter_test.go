@@ -1401,6 +1401,45 @@ func TestFrameSorterTooManyGapsReleasesFrame(t *testing.T) {
 	require.True(t, called.WasCalled(), "release callback must be invoked for rejected frames")
 }
 
+func TestFrameSorterCompactsQueuedShortFrames(t *testing.T) {
+	// Populate many small entries out of order while the reader is stalled.
+	// The missing first byte must remain a gap even after compaction.
+	const size = 65536
+	want := make([]byte, size)
+	for offset := range want {
+		want[offset] = byte(offset)
+	}
+	var released int
+	s := newFrameSorter()
+	for offset := size - 1; offset > 0; offset-- {
+		require.NoError(t, s.Push(want[offset:offset+1], protocol.ByteCount(offset), countFrameReleases{&released}))
+	}
+	require.Zero(t, s.PeekContiguous())
+	require.Less(t, len(s.queue), size/2)
+	require.Positive(t, released)
+
+	// An ordinary frame spanning already compacted data and the remaining
+	// gap can still arrive before the reader starts.
+	require.NoError(t, s.Push(want[:300], 0, nil))
+	got := make([]byte, 0, size)
+	for len(got) < size {
+		offset, data, releaser := s.Pop()
+		require.EqualValues(t, len(got), offset)
+		require.NotEmpty(t, data)
+		got = append(got, data...)
+		if releaser != nil {
+			releaser.PutBack()
+		}
+	}
+	require.Equal(t, want, got)
+	require.Equal(t, size-1, released)
+	require.False(t, s.HasMoreData())
+}
+
+type countFrameReleases struct{ count *int }
+
+func (r countFrameReleases) PutBack() { (*r.count)++ }
+
 func TestFrameSorterRandomized(t *testing.T) {
 	t.Run("short", func(t *testing.T) {
 		testFrameSorterRandomized(t, 25, false, false)

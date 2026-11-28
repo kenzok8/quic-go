@@ -1,7 +1,12 @@
 package quic
 
 import (
+	"errors"
+	"log"
 	"net"
+	"os"
+	"strconv"
+	"sync"
 	"syscall"
 	"time"
 
@@ -22,9 +27,27 @@ type OOBCapablePacketConn interface {
 
 var _ OOBCapablePacketConn = &net.UDPConn{}
 
+var socketBufferWarningOnce sync.Once
+
 func wrapConn(pc net.PacketConn) (rawConn, error) {
-	_ = setReceiveBuffer(pc)
-	_ = setSendBuffer(pc)
+	recvErr := setReceiveBuffer(pc)
+	sendErr := setSendBuffer(pc)
+	if recvErr != nil || sendErr != nil {
+		if errors.Is(recvErr, net.ErrClosed) {
+			recvErr = nil
+		}
+		if errors.Is(sendErr, net.ErrClosed) {
+			sendErr = nil
+		}
+		if recvErr != nil || sendErr != nil {
+			socketBufferWarningOnce.Do(func() {
+				if disabled, _ := strconv.ParseBool(os.Getenv("QUIC_GO_DISABLE_RECEIVE_BUFFER_WARNING")); disabled {
+					return
+				}
+				log.Printf("quic-go: could not configure UDP socket buffers (receive: %v, send: %v)", recvErr, sendErr)
+			})
+		}
+	}
 
 	conn, ok := pc.(interface {
 		SyscallConn() (syscall.RawConn, error)
