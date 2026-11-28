@@ -41,8 +41,11 @@ type CongestionControl interface {
 	OnPacketAcked(number PacketNumber, ackedBytes ByteCount, priorInFlight ByteCount, eventTime time.Time)
 	OnCongestionEvent(number PacketNumber, lostBytes ByteCount, priorInFlight ByteCount)
 	// OnCongestionEventEx reports ACK processing and loss detection. A loss
-	// timer event has no acknowledged packets. The slices are read-only and
-	// are valid only for the duration of the call.
+	// timer event has no acknowledged packets. Path MTU probes lost during
+	// the event are not reported in lostPackets and are already deducted from
+	// priorInFlight, so priorInFlight minus the reported bytes is the number
+	// of bytes in flight after the event. The slices are read-only and are
+	// valid only for the duration of the call.
 	OnCongestionEventEx(priorInFlight ByteCount, eventTime time.Time, ackedPackets []AckedPacketInfo, lostPackets []LostPacketInfo)
 	OnRetransmissionTimeout(packetsRetransmitted bool)
 	SetMaxDatagramSize(size ByteCount)

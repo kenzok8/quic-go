@@ -388,7 +388,8 @@ func (h *sentPacketHandler) ReceivedAck(ack *wire.AckFrame, encLevel protocol.En
 
 	pnSpace.largestAcked = max(pnSpace.largestAcked, largestAcked)
 
-	if err := h.detectLostPackets(rcvTime, encLevel, cc, priorInFlight); err != nil {
+	probeBytesLost, err := h.detectLostPackets(rcvTime, encLevel, cc, priorInFlight)
+	if err != nil {
 		return false, err
 	}
 	h.ackedPacketsInfo = h.ackedPacketsInfo[:0]
@@ -410,7 +411,9 @@ func (h *sentPacketHandler) ReceivedAck(ack *wire.AckFrame, encLevel protocol.En
 
 	if cex, ok := cc.(congestion.SendAlgorithmEx); ok &&
 		(len(h.ackedPacketsInfo) != 0 || len(h.lostPacketsInfo) != 0) {
-		cex.OnCongestionEventEx(priorInFlight, rcvTime, h.ackedPacketsInfo, h.lostPacketsInfo)
+		// A controller rebuilds its in-flight count as priorInFlight minus the
+		// reported bytes, so probe losses are deducted here rather than reported.
+		cex.OnCongestionEventEx(priorInFlight-probeBytesLost, rcvTime, h.ackedPacketsInfo, h.lostPacketsInfo)
 	}
 
 	// After this point, we must not use ackedPackets any longer!
@@ -643,7 +646,7 @@ func (h *sentPacketHandler) detectLostPackets(
 	encLevel protocol.EncryptionLevel,
 	cc congestion.SendAlgorithmWithDebugInfos,
 	priorInFlight protocol.ByteCount,
-) error {
+) (probeBytesLost protocol.ByteCount, err error) {
 	h.lostPacketsInfo = h.lostPacketsInfo[:0]
 	pnSpace := h.getPacketNumberSpace(encLevel)
 	pnSpace.lossTime = time.Time{}
@@ -657,7 +660,8 @@ func (h *sentPacketHandler) detectLostPackets(
 	// Packets sent before this time are deemed lost.
 	lostSendTime := now.Add(-lossDelay)
 
-	err := pnSpace.history.Iterate(func(p *packet) (bool, error) {
+	// Path MTU probes leave in-flight without being congestion losses.
+	err = pnSpace.history.Iterate(func(p *packet) (bool, error) {
 		if p.PacketNumber > pnSpace.largestAcked {
 			return false, nil
 		}
@@ -697,7 +701,9 @@ func (h *sentPacketHandler) detectLostPackets(
 				// the bytes in flight need to be reduced no matter if the frames in this packet will be retransmitted
 				h.removeFromBytesInFlight(p)
 				h.queueFramesForRetransmission(p)
-				if !p.IsPathMTUProbePacket {
+				if p.IsPathMTUProbePacket {
+					probeBytesLost += p.Length
+				} else {
 					cc.OnCongestionEvent(p.PacketNumber, p.Length, priorInFlight)
 					h.lostPacketsInfo = append(h.lostPacketsInfo, congestionExt.LostPacketInfo{
 						PacketNumber: congestionExt.PacketNumber(p.PacketNumber),
@@ -711,7 +717,7 @@ func (h *sentPacketHandler) detectLostPackets(
 		}
 		return true, nil
 	})
-	return err
+	return probeBytesLost, err
 }
 
 func (h *sentPacketHandler) OnLossDetectionTimeout(now time.Time) error {
@@ -727,11 +733,12 @@ func (h *sentPacketHandler) OnLossDetectionTimeout(now time.Time) error {
 			h.tracer.LossTimerExpired(logging.TimerTypeACK, encLevel)
 		}
 		// Early retransmit or time loss detection
-		if err := h.detectLostPackets(now, encLevel, cc, priorInFlight); err != nil {
+		probeBytesLost, err := h.detectLostPackets(now, encLevel, cc, priorInFlight)
+		if err != nil {
 			return err
 		}
 		if cex, ok := cc.(congestion.SendAlgorithmEx); ok && len(h.lostPacketsInfo) != 0 {
-			cex.OnCongestionEventEx(priorInFlight, now, nil, h.lostPacketsInfo)
+			cex.OnCongestionEventEx(priorInFlight-probeBytesLost, now, nil, h.lostPacketsInfo)
 		}
 		return nil
 	}

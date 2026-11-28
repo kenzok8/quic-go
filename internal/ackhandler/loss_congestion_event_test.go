@@ -49,6 +49,60 @@ func newLossCongestionEventHandler(now time.Time) (*sentPacketHandler, *lossReco
 	return h, cc
 }
 
+// A controller rebuilds its in-flight count as priorInFlight minus the bytes
+// reported in the event. Probe losses are deducted from priorInFlight instead
+// of being reported, so that count must still track the handler's.
+func TestSentPacketHandlerProbeLossKeepsReportedInFlightConsistent(t *testing.T) {
+	for _, viaTimer := range []bool{false, true} {
+		name := "ack"
+		if viaTimer {
+			name = "timer"
+		}
+		t.Run(name, func(t *testing.T) {
+			t0 := time.Unix(1000, 0)
+			h, cc := newLossCongestionEventHandler(t0)
+			send := func(size protocol.ByteCount, probe bool) protocol.PacketNumber {
+				pn := h.PopPacketNumber(protocol.Encryption1RTT)
+				h.SentPacket(t0, pn, protocol.InvalidPacketNumber, nil, []Frame{{Frame: &wire.PingFrame{}}},
+					protocol.Encryption1RTT, protocol.ECNNon, size, probe)
+				return pn
+			}
+			// The probe is lost with the first two packets, whichever path declares it.
+			send(1450, true)
+			p1, p2 := send(1200, false), send(1200, false)
+			p3 := send(1200, false)
+			acked := []protocol.PacketNumber{p1, p2, p3}
+			if viaTimer {
+				acked = []protocol.PacketNumber{p3}
+			}
+			_, err := h.ReceivedAck(&wire.AckFrame{AckRanges: ackRanges(acked...)}, protocol.Encryption1RTT, t0.Add(10*time.Millisecond))
+			require.NoError(t, err)
+			inFlightAfterAck := h.bytesInFlight
+			if viaTimer {
+				require.NoError(t, h.OnLossDetectionTimeout(h.GetLossDetectionTimeout()))
+			}
+			require.Zero(t, h.bytesInFlight)
+			require.Len(t, cc.events, map[bool]int{false: 1, true: 2}[viaTimer])
+
+			controllerInFlight := func(e recordedCongestionEvent) congestionExt.ByteCount {
+				n := e.priorInFlight
+				for _, a := range e.acked {
+					n -= a.BytesAcked
+				}
+				for _, l := range e.lost {
+					n -= l.BytesLost
+					require.NotEqual(t, protocol.PacketNumber(0), l.PacketNumber, "probe reported as congestion loss")
+				}
+				return n
+			}
+			require.Equal(t, congestionExt.ByteCount(inFlightAfterAck), controllerInFlight(cc.events[0]))
+			if viaTimer {
+				require.Equal(t, congestionExt.ByteCount(h.bytesInFlight), controllerInFlight(cc.events[1]))
+			}
+		})
+	}
+}
+
 func TestSentPacketHandlerPMTUProbeCongestionEvents(t *testing.T) {
 	for _, viaTimer := range []bool{false, true} {
 		name := "ack"
@@ -97,7 +151,13 @@ func TestSentPacketHandlerPMTUProbeCongestionEvents(t *testing.T) {
 
 			require.Equal(t, lost, cc.losses)
 			require.Len(t, cc.events, 1)
-			require.Equal(t, priorInFlight, cc.events[0].priorInFlight)
+			// In the ACK case the probe's bytes left in-flight in this event without
+			// being reported in the vector; in the timer case they are still in flight.
+			wantPrior := priorInFlight
+			if !viaTimer {
+				wantPrior -= 1450
+			}
+			require.Equal(t, wantPrior, cc.events[0].priorInFlight)
 			require.Equal(t, ackTime, cc.events[0].time)
 			require.Equal(t, lost, cc.events[0].lost)
 			require.Len(t, cc.events[0].acked, len(acked))
