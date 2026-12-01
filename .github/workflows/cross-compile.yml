@@ -6,24 +6,24 @@ permissions:
 
 jobs:
   crosscompile:
-    strategy:
-      fail-fast: false
-      matrix:
-        go: [ "1.24.x", "1.26.x" ]
     runs-on: ${{ fromJSON(vars['CROSS_COMPILE_RUNNER_UBUNTU'] || '"ubuntu-latest"') }}
-    name: "Cross Compilation (Go ${{matrix.go}})"
-    timeout-minutes: 30
+    name: "Cross Compilation (Linux targets)"
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
-          go-version: ${{ matrix.go }}
-      - name: Install build utils
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y gcc-multilib
+          go-version: "1.26.x"
       - name: Install dependencies
         run: go build example/main.go
       - name: Run cross compilation
-        # run in parallel on as many cores as are available on the machine
-        run: go tool dist list | xargs -I % -P "$(nproc)" .github/workflows/cross-compile.sh %
+        # Only the targets dae actually publishes (linux, 13 GOARCH values).
+        # `go tool dist list` also built windows, darwin, freebsd, wasm and the
+        # rest, none of which can ever carry a dae binary, and the job ran
+        # twice for two Go versions when go.mod requires just one.
+        run: |
+          printf '%s\n' \
+            linux/amd64 linux/arm64 linux/386 linux/arm \
+            linux/mips linux/mipsle linux/mips64 linux/mips64le \
+            linux/loong64 linux/riscv64 linux/ppc64 linux/ppc64le linux/s390x \
+            | xargs -I % -P "$(nproc)" .github/workflows/cross-compile.sh %

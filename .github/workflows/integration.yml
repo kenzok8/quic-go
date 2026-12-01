@@ -8,24 +8,25 @@ jobs:
   integration:
     strategy:
       fail-fast: false
+      # Same scoping as unit.yml: linux only, on the Go line quic-go actually
+      # requires. dae never runs a quic-go server and never ships a windows or
+      # macos binary, so those legs only added minutes and flaky runners. The
+      # race and 32-bit variants stay: dae ships 386/mips/mipsle and the race
+      # detector is what catches the transport bugs this fork exists for.
       matrix:
-        os: [ "ubuntu" ]
-        go: [ "1.24.x", "1.26.x" ]
-        race: [ false ]
-        use32bit: [ false ]
         include:
           - os: "ubuntu"
             go: "1.26.x"
-            race: true
+            race: false
+            use32bit: false
           - os: "ubuntu"
             go: "1.26.x"
+            race: true
+            use32bit: false
+          - os: "ubuntu"
+            go: "1.26.x"
+            race: false
             use32bit: true
-          - os: "windows"
-            go: "1.26.x"
-            race: false
-          - os: "macos"
-            go: "1.26.x"
-            race: false
     runs-on: ${{ fromJSON(vars[format('INTEGRATION_RUNNER_{0}', matrix.os)] || format('"{0}-latest"', matrix.os)) }}
     timeout-minutes: 30
     defaults:
@@ -70,9 +71,6 @@ jobs:
         env:
           QUIC_GO_DISABLE_ECN: true
         run: go test ${{ env.RACEFLAG }} -v -timeout 5m -shuffle=on ./integrationtests/self -version=1 ${{ env.QLOGFLAG }}
-      - name: Run benchmarks
-        if: ${{ !matrix.race }}
-        run: go test -v -run=^$ -timeout 5m -shuffle=on -bench=. ./integrationtests/self
       - name: save qlogs
         if: ${{ always() && env.DEBUG == 'true' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
