@@ -132,9 +132,7 @@ func newDatagramQueue(hasData func(), logger utils.Logger) *datagramQueue {
 		closed:  make(chan struct{}),
 		logger:  logger,
 	}
-	// Pre-allocate the receive ring so steady-state enqueue never triggers
-	// growth allocations.
-	q.rcvQueue.Init(maxDatagramRcvQueueLen)
+	// The receive ring is not allocated here: see HandleDatagramFrame.
 	return q
 }
 
@@ -230,6 +228,14 @@ func (h *datagramQueue) HandleDatagramFrame(f *wire.DatagramFrame) {
 	wire.PutDatagramFrame(f)
 	var queued bool
 	h.rcvMx.Lock()
+	if h.rcvQueue.Cap() == 0 {
+		// Allocate the receive ring on the first datagram, at full capacity so
+		// steady-state enqueue never triggers growth allocations. Most QUIC
+		// connections of a proxy carry streams and never receive a DATAGRAM
+		// frame; pre-allocating the ring in newDatagramQueue made each of them
+		// pay for maxDatagramRcvQueueLen slots it never used.
+		h.rcvQueue.Init(maxDatagramRcvQueueLen)
+	}
 	if h.rcvQueue.Len() < maxDatagramRcvQueueLen {
 		// The ring grows when PushBack runs past its initialized capacity, so
 		// the Len admission guard is what keeps the storage bounded.
