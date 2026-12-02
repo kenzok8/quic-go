@@ -296,3 +296,39 @@ func TestReceiveQueueStorageBoundedWithoutFullDrain(t *testing.T) {
 		t.Fatal("queue must be empty after drain")
 	}
 }
+
+// TestDatagramQueueReceiveRingIsLazy pins the per-connection saving: a queue
+// that never receives a DATAGRAM frame holds no receive ring, the first
+// datagram allocates it at full capacity, and the admission guard keeps it
+// there. Receiving from and closing such a queue before any datagram must
+// be safe.
+func TestDatagramQueueReceiveRingIsLazy(t *testing.T) {
+	q := newDatagramQueue(func() {}, utils.DefaultLogger)
+	require.Zero(t, q.rcvQueue.Cap(), "a new queue must not hold a receive ring")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+	defer cancel()
+	_, err := q.Receive(ctx)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	q.CloseWithError(errors.New("closed before any datagram"))
+	_, err = q.Receive(context.Background())
+	require.EqualError(t, err, "closed before any datagram")
+	require.Zero(t, q.rcvQueue.Cap(), "closing an unused queue must not allocate the ring")
+
+	q = newDatagramQueue(func() {}, utils.DefaultLogger)
+	q.HandleDatagramFrame(&wire.DatagramFrame{Data: []byte("first")})
+	require.Equal(t, maxDatagramRcvQueueLen, q.rcvQueue.Cap(), "the first datagram allocates the ring at full capacity")
+	data, err := q.Receive(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, []byte("first"), data)
+	q.ReleaseDatagram(data)
+
+	// Filling past the limit drops the surplus and never grows the ring.
+	for i := 0; i < maxDatagramRcvQueueLen+5; i++ {
+		q.HandleDatagramFrame(&wire.DatagramFrame{Data: make([]byte, 16)})
+	}
+	require.Equal(t, maxDatagramRcvQueueLen, q.rcvQueue.Len())
+	require.Equal(t, maxDatagramRcvQueueLen, q.rcvQueue.Cap())
+	q.CloseWithError(errors.New("done"))
+	require.True(t, q.rcvQueue.Empty())
+}
