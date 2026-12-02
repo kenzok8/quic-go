@@ -463,6 +463,12 @@ func TestTransportConnetionRedialHandshakeError(t *testing.T) {
 func TestTransportCloseEstablishedConnections(t *testing.T) {
 	mockCtrl := gomock.NewController(t)
 	conn := mockquic.NewMockEarlyConnection(mockCtrl)
+	// getRoundTripper probes the handshake state of a connection whose dial
+	// has already finished. Whether that is the case depends on scheduling,
+	// so the expectation has to hold for a finished handshake as well.
+	handshakeChan := make(chan struct{})
+	close(handshakeChan)
+	conn.EXPECT().HandshakeComplete().Return(handshakeChan).AnyTimes()
 	tr := &Transport{
 		Dial: func(context.Context, string, *tls.Config, *quic.Config) (quic.EarlyConnection, error) {
 			return conn, nil
