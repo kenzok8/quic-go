@@ -2150,6 +2150,62 @@ func TestConnectionGSOBatchPreservesDatagramAtBufferTail(t *testing.T) {
 	require.Equal(t, numSmall+1, sent)
 }
 
+// Linux rejects a UDP_SEGMENT send of more than 128 segments with EINVAL,
+// which costs the connection its GSO for good. The batch used to be bounded
+// by the buffer alone, and 20 KiB hold hundreds of the short packets that
+// DATAGRAM traffic produces. It is closed at maxGSOSegments now.
+func TestConnectionGSOBatchIsCappedAtMaxSegments(t *testing.T) {
+	mockCtrl := gomock.NewController(t)
+	tp := newTestPacketPacker(t, mockCtrl, protocol.PerspectiveServer)
+	tc := newServerTestConnection(t, mockCtrl, nil, true, connectionOptSentPacketHandler(tp.pnManager))
+	tc.conn.packer = tp.packer
+	queue := tc.conn.sendQueue.(*sendQueue)
+	t.Cleanup(queue.drain)
+
+	const pnLen = protocol.PacketNumberLen2
+	var pn protocol.PacketNumber
+	tp.pnManager.EXPECT().PeekPacketNumber(protocol.Encryption1RTT).DoAndReturn(func(protocol.EncryptionLevel) (protocol.PacketNumber, protocol.PacketNumberLen) {
+		return pn, pnLen
+	}).AnyTimes()
+	tp.pnManager.EXPECT().PopPacketNumber(protocol.Encryption1RTT).DoAndReturn(func(protocol.EncryptionLevel) protocol.PacketNumber {
+		pn++
+		return pn - 1
+	}).AnyTimes()
+	tp.pnManager.EXPECT().SendMode(gomock.Any()).Return(ackhandler.SendAny).AnyTimes()
+	tp.pnManager.EXPECT().ECNMode(true).Return(protocol.ECT1).AnyTimes()
+	tp.pnManager.EXPECT().SentPacket(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).AnyTimes()
+	tp.framer.EXPECT().HasData().Return(false).AnyTimes()
+	tp.ackFramer.EXPECT().GetAckFrame(protocol.Encryption1RTT, gomock.Any(), true).AnyTimes()
+	sealer := newMockShortHeaderSealer(mockCtrl)
+	tp.sealingManager.EXPECT().Get1RTTSealer().Return(sealer, nil).AnyTimes()
+
+	const version = protocol.Version1
+	headerLen := int(wire.ShortHeaderLen(tp.packer.getDestConnID(), pnLen))
+	tiny := &wire.DatagramFrame{DataLenPresent: true, Data: []byte{1}}
+	segSize := headerLen + int(tiny.Length(version)) + sealer.Overhead()
+	// The buffer bound alone lets the whole queue below, well past the
+	// kernel's 128 segments, into one batch of these.
+	maxSize := int(tc.conn.maxPacketSize())
+	require.Greater(t, (protocol.MaxLargePacketBufferSize-maxSize)/segSize, 3*maxGSOSegments)
+	// Three full batches, so the later ones show that the count restarts.
+	const num = 3 * maxGSOSegments
+	for range num {
+		require.NoError(t, tp.datagramQueue.Add(tiny))
+	}
+
+	require.NoError(t, tc.conn.sendPacketsWithGSO(time.Now()))
+	require.Nil(t, tp.datagramQueue.Peek())
+
+	var segments []int
+	for len(queue.queue) > 0 {
+		entry := <-queue.queue
+		require.Equal(t, uint16(segSize), entry.gsoSize)
+		segments = append(segments, int(entry.buf.Len()/protocol.ByteCount(segSize)))
+		entry.buf.Release()
+	}
+	require.Equal(t, []int{maxGSOSegments, maxGSOSegments, maxGSOSegments}, segments)
+}
+
 // A packet peeled onto a new batch was already registered with the marking of
 // the batch it was packed into. If the marking changes as it is registered (it
 // is the last ECN testing packet), it must still be sent with the registered
