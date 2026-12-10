@@ -2076,6 +2076,15 @@ func (s *connection) sendPacketsWithoutGSO(now time.Time) error {
 	}
 }
 
+// maxGSOSegments caps how many packets one UDP_SEGMENT send merges. Linux
+// rejects more than 128 segments (UDP_MAX_SEGMENTS) with EINVAL, which the
+// send conn takes as "no GSO on this path": it resends the batch one packet
+// per syscall and drops GSO for the rest of the connection. The buffer bound
+// alone does not keep a batch under that: 20 KiB hold hundreds of the short
+// packets DATAGRAM traffic produces. Half the kernel's limit leaves room for
+// drivers with a lower one, and 64 packets still amortize the syscall.
+const maxGSOSegments = 64
+
 func (s *connection) sendPacketsWithGSO(now time.Time) error {
 	maxSize := s.maxPacketSize()
 
@@ -2097,6 +2106,8 @@ func (s *connection) sendPacketsWithGSO(now time.Time) error {
 	// throughput, measured on loopback).
 	var segSize protocol.ByteCount
 	var lastSize protocol.ByteCount
+	// segments counts the packets merged into the batch in buf.
+	var segments int
 	var stopMerging bool
 	for {
 		// Each GSO batch gets its own buffer: sendQueue.Send hands the
@@ -2107,6 +2118,7 @@ func (s *connection) sendPacketsWithGSO(now time.Time) error {
 		buf := getLargePacketBuffer()
 		for {
 			var dontSendMore bool
+			buffered := buf.Len()
 			size, err := s.appendOneShortHeaderPacket(buf, maxSize, ecn, now)
 			if err != nil {
 				if err != errNothingToPack {
@@ -2157,6 +2169,7 @@ func (s *connection) sendPacketsWithGSO(now time.Time) error {
 				buf = oversize
 				segSize = size
 				lastSize = size
+				segments = 1
 				stopMerging = false
 			} else if stopMerging || size != lastSize {
 				// First packet of a different (smaller) size: it
@@ -2165,6 +2178,9 @@ func (s *connection) sendPacketsWithGSO(now time.Time) error {
 				lastSize = size
 			} else {
 				lastSize = size
+			}
+			if buf.Len() > buffered {
+				segments++
 			}
 
 			if !dontSendMore {
@@ -2188,7 +2204,8 @@ func (s *connection) sendPacketsWithGSO(now time.Time) error {
 			// 3. The next packet will have the same ECN marking
 			// 4. We still have room for a full-size packet. A smaller limit
 			//    could make the packer discard a DATAGRAM that fits the path MTU.
-			if !dontSendMore && !stopMerging && segSize > 0 && size == segSize && nextECN == ecn && buf.Len()+maxSize <= buf.Cap() {
+			// 5. The kernel accepts the segment count (see maxGSOSegments).
+			if !dontSendMore && !stopMerging && segSize > 0 && size == segSize && nextECN == ecn && segments < maxGSOSegments && buf.Len()+maxSize <= buf.Cap() {
 				continue
 			}
 
@@ -2199,6 +2216,7 @@ func (s *connection) sendPacketsWithGSO(now time.Time) error {
 			// first packet determines the new segment size.
 			segSize = 0
 			lastSize = 0
+			segments = 0
 			stopMerging = false
 			ecn = nextECN
 
